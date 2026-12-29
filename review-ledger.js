@@ -101,7 +101,16 @@ const LABEL_RE = /^\s*([A-Z]\d{1,2}(?:[a-z])?)\b\s*(?:[（(]([^）)]*)[）)])?\s
 const NUMBER_RE = /^\s*(?:第)?(\d{1,3})\s*[.、)：)]\s*(.+)$/;
 const SUB_RE = /^\s*([a-z])\)\s+(.+)$/;
 const BULLET_RE = /^\s*[-*•]\s+(.+)$/;
-const DONE_SECTION_RE = /已确认修好|已修好|确认已修|already fixed|confirmed fixed/i;
+// Only a heading that *starts* with the confirmed-fixed phrase counts
+// (after an optional enumeration like 一、/1.): a heading merely
+// mentioning it — "合并前修（已确认修好除外）", "Not confirmed fixed" —
+// is not a confirmed-fixed section, and looser phrases ("已修好")
+// do not count either.
+const DONE_SECTION_RE = /^(?:[一二三四五六七八九十]+、|\d+\s*[.、)：)]\s*|[A-Za-z]\s*[.、)]\s*)?(?:已确认修好|confirmed fixed\b)/i;
+// Ledger ids are R<digits>; a review label in that namespace (R1, R2…)
+// would collide with a generated id now or later, making `mark R1`
+// ambiguous. Reject it at import instead of silently shadowing.
+const RESERVED_LABEL_RE = /^R\d+$/;
 
 function severityOf(text) {
   if (/阻塞|（高）|\(high\)|\bP0\b|error 级/i.test(text)) return 'high';
@@ -154,7 +163,7 @@ function splitReview(text, { confirmedDone = false } = {}) {
       // L1: a "confirmed fixed" heading is reviewer prose, not proof.
       // Import everything pending unless the caller explicitly opts in
       // with --confirmed-done.
-      status: confirmedDone && DONE_SECTION_RE.test(it.section || '') ? 'done' : 'pending',
+      status: confirmedDone && DONE_SECTION_RE.test((it.section || '').trim()) ? 'done' : 'pending',
     }))
     .filter(it => it.text.length >= 4);
 }
@@ -165,7 +174,19 @@ function importText(file, text, source, opts = {}) {
   if (parsed.length === 0) {
     fail('no review items found in input (expected numbered / labelled / bullet lines); nothing imported');
   }
+  const reserved = parsed.filter(p => p.label && RESERVED_LABEL_RE.test(p.label));
+  if (reserved.length) {
+    fail(`review label(s) ${reserved.map(p => p.label).join(', ')} collide with ` +
+      `ledger R-ids (R<digits> is reserved); rename the label(s) in the review ` +
+      `text (e.g. use another prefix) and re-import; nothing imported`);
+  }
   const data = loadLedger(file, { create: true });
+  const existingReserved = data.items.filter(it => it.label && RESERVED_LABEL_RE.test(it.label));
+  if (existingReserved.length) {
+    fail(`ledger item(s) ${existingReserved.map(it => `${it.id} [${it.label}]`).join(', ')} ` +
+      `have label(s) colliding with ledger R-ids; rename the label in ${file} ` +
+      `before importing; nothing imported`);
+  }
   const byHash = new Map(data.items.map(it => [it.hash, it]));
   const batchSeen = new Set();
   let added = 0, skipped = 0, reopened = 0;
@@ -210,6 +231,11 @@ function importText(file, text, source, opts = {}) {
     data.items.push(item);
     byHash.set(hash, item);
     added++;
+    if (item.status === 'done') {
+      // --confirmed-done settles without a mark command, so say which
+      // items it settled; a silent done is how items get lost.
+      console.log(`confirmed done ${item.id}: ${item.text}`);
+    }
   }
   saveLedger(file, data);
   const pending = data.items.filter(it => it.status === 'pending').length;
@@ -295,10 +321,18 @@ function cmdMark(file, id, status, opts) {
     fail('done requires --evidence <commit/PR/test> — an unverifiable done is how items get lost');
   }
   const data = loadLedger(file);
-  // L4: an exact R-id always wins; a label must match exactly one item.
-  let it = data.items.find(x => x.id === id);
+  // L4: a label must match exactly one item. If the name is both an
+  // R-id and a *different* item's label, it is ambiguous — error
+  // instead of letting the R-id silently shadow the labelled item.
+  const byId = data.items.find(x => x.id === id);
+  const byLabel = data.items.filter(x => x.label === id);
+  const labelOthers = byLabel.filter(x => x !== byId);
+  if (byId && labelOthers.length) {
+    fail(`${id} is ambiguous: it is the R-id of one item and the label of ` +
+      `${labelOthers.map(x => x.id).join(', ')}; rename the label in the ledger`);
+  }
+  let it = byId;
   if (!it) {
-    const byLabel = data.items.filter(x => x.label === id);
     if (byLabel.length > 1) {
       fail(`label ${id} is ambiguous (${byLabel.map(x => x.id).join(', ')}); mark by R-id`);
     }
@@ -460,6 +494,9 @@ function selfTest() {
     check(r.code === 0 && doneItems[0].status === 'done' &&
       doneItems.filter(i => i.status === 'pending').length === 4,
       'L1: --confirmed-done explicitly imports confirmed-fixed section as done');
+    check(/confirmed done R1: 未知参数 exit 2/.test(r.out) &&
+      !/confirmed done R2:/.test(r.out),
+      'B: --confirmed-done prints each item it marks done, only those');
     check(items.some(i => i.label === 'M1' && i.severity === 'high'),
       'label and severity parsed');
     r = run(['check', '--file', ledger]);
@@ -561,6 +598,55 @@ function selfTest() {
       'L4: marking an ambiguous label errors and lists R-ids');
     r = run(['mark', 'R2', 'done', '--evidence', 'x', '--file', ledger4]);
     check(r.code === 0, 'L4: marking by exact R-id still works');
+    // A: an R<digits> review label collides with generated R-ids.
+    const ledgerA = path.join(dir, 'ledger-reserved.json');
+    const reservedInput = path.join(dir, 'reserved.txt');
+    fs.writeFileSync(reservedInput, 'R1 第一条意见\nR2 第二条意见\n');
+    r = run(['import', reservedInput, '--file', ledgerA]);
+    check(r.code === 2 && /collide with ledger R-ids/.test(r.out) &&
+      !fs.existsSync(ledgerA),
+      'A: importing R<digits> labels errors exit 2, nothing imported');
+    // A: a pre-existing colliding label blocks import, ledger untouched.
+    const collideLedger = path.join(dir, 'collide.json');
+    const collideData = { version: 1, nextId: 3, items: [
+      { id: 'R1', label: 'M1', section: null, severity: null, text: 'first item',
+        status: 'pending', evidence: null, note: null, source: null, hash: 'h1' },
+      { id: 'R2', label: 'R1', section: null, severity: null, text: 'second item',
+        status: 'pending', evidence: null, note: null, source: null, hash: 'h2' }] };
+    fs.writeFileSync(collideLedger, JSON.stringify(collideData));
+    r = run(['import', one, '--file', collideLedger]);
+    check(r.code === 2 && /colliding with ledger R-ids/.test(r.out) &&
+      fs.readFileSync(collideLedger, 'utf8') === JSON.stringify(collideData),
+      'A: existing R<digits> label blocks import, ledger unchanged');
+    r = run(['mark', 'R1', 'done', '--evidence', 'x', '--file', collideLedger]);
+    check(r.code === 2 && /ambiguous/.test(r.out) && /label of R2/.test(r.out),
+      'A: mark by a name that is both R-id and another label errors exit 2');
+    r = run(['mark', 'R2', 'done', '--evidence', 'x', '--file', collideLedger]);
+    check(r.code === 0, 'A: mark by an uncollided R-id still works');
+    // B: only headings starting with 已确认修好 / confirmed fixed count.
+    const ledgerB = path.join(dir, 'ledger-confirmed-headings.json');
+    const headingsInput = path.join(dir, 'headings.txt');
+    fs.writeFileSync(headingsInput, [
+      '【一、已确认修好】',
+      '- 甲条目真的修好了',
+      '【Confirmed fixed】',
+      '- 乙条目也修好了',
+      '【三、合并前修（已确认修好除外）】',
+      '- 丙条目只是标题中段提到',
+      '【Not confirmed fixed】',
+      '- 丁条目明确没修好',
+      '【已修好】',
+      '- 戊条目措辞不够格',
+    ].join('\n'));
+    r = run(['import', headingsInput, '--confirmed-done', '--file', ledgerB]);
+    const headingItems = JSON.parse(run(['list', '--file', ledgerB, '--json']).out);
+    check(r.code === 0 &&
+      headingItems.map(i => i.status).join(',') === 'done,done,pending,pending,pending',
+      'B: --confirmed-done only for headings starting with 已确认修好/confirmed fixed');
+    check(/confirmed done R1: 甲条目/.test(r.out) &&
+      /confirmed done R2: 乙条目/.test(r.out) &&
+      !/confirmed done R[345]:/.test(r.out),
+      'B: printed confirmed-done lines match exactly the done items');
     // BOM: ledger files with a BOM load; source uses the escape, not a
     // literal invisible BOM character.
     const bomLedger = path.join(dir, 'bom.json');

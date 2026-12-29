@@ -111,7 +111,11 @@ code-check ledger check --require-evidence   # exit 1 while anything pending
 Import splits review text into numbered items (numbered / labelled
 `M1（高）` / bullet / sub-points) and imports **everything as
 pending** — a "confirmed fixed" heading is reviewer prose, not proof;
-pass `--confirmed-done` explicitly to import that section as done.
+pass `--confirmed-done` explicitly to import that section as done
+(only headings *starting* with `已确认修好` / `confirmed fixed` count,
+and each item settled that way is printed). Review labels in the
+`R<digits>` namespace are rejected at import: they would collide with
+the ledger's own R-ids and make `mark` ambiguous.
 Re-importing the same text is idempotent while items are pending, but
 a duplicate of a `done`/`wontfix` item **reopens it to pending** (and
 prints that it did): the same comment coming back means the earlier

@@ -93,6 +93,31 @@ answer them in the PR description:
 - **C13** Each path/constant has exactly one definition source.
 - **C14** Default config must not act outward on its own. Default off.
 
+## review-ledger: checklist reconciliation
+
+Lint cannot stop review items getting lost between "reviewer said it"
+and "fix task dispatched", or nobody reconciling item-by-item before
+the PR goes up. That is a process gap, so this repo also ships
+`review-ledger` (same tool, `code-check ledger …` subcommand):
+
+```sh
+code-check ledger import review.txt --source "PR #1 round 2"
+code-check ledger export            # pending checklist for the dispatch brief
+code-check ledger mark R7 done --evidence "commit abc123, self-test pass"
+code-check ledger mark R15 wontfix --note "accepted, documented in README"
+code-check ledger check --require-evidence   # exit 1 while anything pending
+```
+
+Import splits review text into numbered items (numbered / labelled
+`M1（高）` / bullet / sub-points; a "confirmed fixed" section imports
+as done). Re-importing the same text is idempotent (dedup by content
+hash). `wontfix` requires a reason; `done` without evidence warns, and
+`check --require-evidence` fails on it. An empty or missing ledger
+exits 2 — a check that reconciled nothing never looks like a clean
+pass. Ledger file: `--file`, else `$REVIEW_LEDGER`, else
+`./.review-ledger.json` (gitignored). Also installed standalone as
+`review-ledger` with the same commands.
+
 ## Install
 
 ```sh

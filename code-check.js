@@ -607,11 +607,19 @@ const USAGE = `Usage:
   code-check --strict          warnings also fail (exit 1)
   code-check --no-manual       skip the manual checklist reminder
   code-check --self-test       run bundled fixture tests
+  code-check ledger <cmd>      review-comment checklist reconciliation
+                               (import/list/export/mark/check; see review-ledger.js)
 Exit: 1 = error findings (or warnings with --strict); 2 = usage error
 (unknown flag, missing path, or zero files scanned).`;
 
 function main(argv) {
   const args = argv.slice(2);
+  // Checklist reconciliation lives in the same repo: `code-check ledger …`
+  // (also installed standalone as `review-ledger`).
+  if (args[0] === 'ledger') {
+    return require('./review-ledger.js').main(
+      [argv[0], argv[1], ...args.slice(1)]);
+  }
   const KNOWN = new Set(['--json', '--strict', '--no-manual', '--self-test', '--help', '-h']);
   const unknown = args.filter(a => a.startsWith('-') && !KNOWN.has(a));
   if (unknown.length) {

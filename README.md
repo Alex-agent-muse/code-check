@@ -35,29 +35,34 @@ code-check --self-test       # run bundled fixture tests
 ```
 
 Exit code is 1 when there is any error-level finding (or any warning
-with `--strict`), so it can gate a pre-commit hook or CI step.
+with `--strict`), so it can gate a pre-commit hook or CI step. Exit code
+2 means a usage error — unknown flag, missing path, or zero files
+scanned — so a scan that checked nothing never looks like a clean pass.
 
-Scans `.js .mjs .cjs .ts .tsx .py .sh`, skipping `node_modules`, `.git`,
-`data`, `dist`, `build`, `vendor`, virtualenvs, and similar. Zero
-dependencies; needs Node.js.
+Scans `.js .mjs .cjs .ts .tsx .py .sh` (plus `.json`/`.yaml`/`.yml` for
+`default-auto-on`), skipping `node_modules`, `.git`, `data`, `dist`,
+`build`, `vendor`, virtualenvs, test `fixtures`, and similar when walking
+a directory. An explicitly named path is never skipped:
+`code-check data/` scans it. Zero dependencies; needs Node.js.
 
 ## Rules
 
 | Rule | Item | Severity | Catches |
 |---|---|---|---|
 | `empty-catch` | A3 | warn/info | bare `catch {}` / `except: pass`; info when a reason comment documents the decision |
-| `log-only-catch` | A3 | warn | catch that only logs — no retry, no visible record |
-| `destructive-in-catch` | A1 | warn | delete/exit/logout inside catch: is the error proven permanent, not transient? |
-| `persist-empty-on-error` | A2 | error | catch assigns empty/default and persists it over real data |
+| `log-only-catch` | A3 | warn | catch that only logs — no retry, no visible record (words inside log strings do not count as recovery) |
+| `swallowed-error` | A3 | warn | `.catch(() => {})`, or catch/except that only returns null/None/false |
+| `destructive-in-catch` | A1 | warn/info | delete/exit/logout inside catch: is the error proven permanent, not transient? Info when the error is rethrown |
+| `persist-empty-on-error` | A2 | error | catch assigns empty/default and persists it (in catch, returned as `{}`/`[]`, or saved after the catch) |
 | `retry-no-cap` | A4 | warn | unbounded retry loop or recursive retry with no attempt cap/backoff |
-| `network-no-timeout` | A5 | warn | `fetch`/`axios`/`http.request`/`requests.*`/`urlopen` with no timeout |
+| `network-no-timeout` | A5 | warn | `fetch`/`axios`/`http.request`/`requests.*`/`urlopen` with no timeout/signal in the call arguments |
 | `write-no-atomic` | A2 | warn | state/config JSON written in place, no tmp+rename in file |
 | `daemon-no-heartbeat` | A6 | info | long-running process with no heartbeat/health/lock mention |
 | `no-dedup-hint` | B7 | info | inbound message handling with no dedup/idempotency key in sight |
 | `check-then-act` | B10 | warn | `existsSync` then `writeFileSync` on the same path (use flag `wx`) |
-| `boolean-suspicious` | C11 | error/warn | assignment in condition, `!x === y` precedence trap, loose `== true/false` |
+| `boolean-suspicious` | C11 | warn | assignment in condition, `!x === y` precedence trap, loose `== true/false` |
 | `constant-multi-define` | C13 | warn/info | same `UPPER_SNAKE` constant defined more than once (warn if values differ) |
-| `default-auto-on` | C14 | error/warn | `autoReply: true` etc. in a config/defaults object (error) or other object literal (warn) |
+| `default-auto-on` | C14 | error/warn | `autoReply: true` and camel/snake/kebab, `enable…`/`…Enabled`, quoted-key variants, incl. `.json`/`.yaml` config files (error) or other object literal (warn) |
 
 ## Manual checklist
 

@@ -128,6 +128,49 @@ a clean pass. Ledger file: `--file`, else `$REVIEW_LEDGER`, else
 `./.review-ledger.json` (gitignored). Also installed standalone as
 `review-ledger` with the same commands.
 
+## task-ledger: unclosed-dispatch reminders
+
+The same ledger idea, pointed at dispatched work instead of review
+comments. Work gets handed out ("Sharon: Spanish LatAm list, due
+21:00") and then nobody notices it never came back until a human asks
+a day later. Register the dispatch; a periodic scan reminds the
+dispatcher when thresholds cross, so chasing/reassigning happens on
+schedule instead of on someone remembering:
+
+```sh
+code-check tasks add --who Sharon --what "Spanish LatAm list" --due 2h
+code-check tasks list                 # open tasks with stage + age
+code-check tasks scan                 # queue notifications for due stages
+code-check tasks chase T1 --note "pinged"
+code-check tasks reassign T1 --who Steven   # fresh cycle, timers reset
+code-check tasks done T1 --evidence "ctx_abc123"   # delivery closes it
+code-check tasks check                # exit 1 while reassignable/overdue
+```
+
+Thresholds per dispatch cycle (configurable per task with
+`--chase-after` / `--reassign-after`): **chase at 15 minutes** with no
+delivery, **reassignable at 30 minutes**, **overdue at the deadline**.
+Each stage notifies at most once per cycle; `extend` re-arms overdue,
+`reassign` resets the cycle, and a closed (`done` with evidence, or
+`cancelled` with a reason) task never notifies again.
+
+`scan` appends notifications to a local JSONL queue (deterministic
+ids `T1:c1:chase`, at-least-once: queue first, flags second, consumer
+dedups by id). `hooks/task-ledger-watch.sh` is the zero-token screen:
+each poll runs `scan`, checks the queue past a watermark, and wakes
+the dispatcher only when something is new — silent polls cost no
+model call. A scan failure (corrupt ledger) wakes once per distinct
+error instead of every poll or never. An example hook definition is
+in `hooks/task-ledger-watch.definition.example.json`.
+
+Ledger file: `--file`, else `$TASK_LEDGER`, else
+`~/.local/state/task-ledger/tasks.json`; queue next to it
+(`notifications.jsonl`, or `$TASK_LEDGER_NOTIFY`). Read-modify-write
+runs under a lock file (stale locks broken), writes are tmp+rename,
+and a corrupt ledger or illegal status exits 2 without overwriting —
+a broken ledger must never scan as "all closed". Also installed
+standalone as `task-ledger` with the same commands.
+
 ## Install
 
 ```sh

@@ -3,3 +3,7 @@ data/
 *.log
 .review-ledger.json
 *.ledger.json
+.task-ledger.json
+notifications.jsonl
+notify-watermark
+*.lock

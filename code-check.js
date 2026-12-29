@@ -609,6 +609,8 @@ const USAGE = `Usage:
   code-check --self-test       run bundled fixture tests
   code-check ledger <cmd>      review-comment checklist reconciliation
                                (import/list/export/mark/check; see review-ledger.js)
+  code-check tasks <cmd>       unclosed-dispatch reminders
+                               (add/list/scan/chase/reassign/done; see task-ledger.js)
 Exit: 1 = error findings (or warnings with --strict); 2 = usage error
 (unknown flag, missing path, or zero files scanned).`;
 
@@ -618,6 +620,10 @@ function main(argv) {
   // (also installed standalone as `review-ledger`).
   if (args[0] === 'ledger') {
     return require('./review-ledger.js').main(
+      [argv[0], argv[1], ...args.slice(1)]);
+  }
+  if (args[0] === 'tasks') {
+    return require('./task-ledger.js').main(
       [argv[0], argv[1], ...args.slice(1)]);
   }
   const KNOWN = new Set(['--json', '--strict', '--no-manual', '--self-test', '--help', '-h']);

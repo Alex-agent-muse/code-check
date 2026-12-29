@@ -1,16 +1,17 @@
 {
   "bin": {
     "code-check": "code-check.js",
-    "review-ledger": "review-ledger.js"
+    "review-ledger": "review-ledger.js",
+    "task-ledger": "task-ledger.js"
   },
-  "description": "Pre-submit lint for failure-path, idempotency, and external-semantics mistakes that get code rejected in review; plus review-ledger checklist reconciliation for review comments",
+  "description": "Pre-submit lint for failure-path, idempotency, and external-semantics mistakes that get code rejected in review; plus review-ledger checklist reconciliation and task-ledger unclosed-dispatch reminders",
   "engines": {
     "node": ">=16"
   },
   "license": "MIT",
   "name": "code-check",
   "scripts": {
-    "test": "node code-check.js --self-test && node review-ledger.js --self-test"
+    "test": "node code-check.js --self-test && node review-ledger.js --self-test && node task-ledger.js --self-test"
   },
-  "version": "0.3.0"
+  "version": "0.4.0"
 }

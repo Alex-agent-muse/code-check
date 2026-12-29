@@ -34,30 +34,38 @@ code-check --no-manual       # skip the manual checklist reminder
 code-check --self-test       # run bundled fixture tests
 ```
 
+Treat it as a reminder, not a gate: it is a heuristic, so findings need
+a human look and a clean run does not prove the checklist items hold.
 Exit code is 1 when there is any error-level finding (or any warning
-with `--strict`), so it can gate a pre-commit hook or CI step.
+with `--strict`, if you deliberately want warnings to fail a step).
+Exit code 2 means a usage error — unknown flag, missing path, or zero
+files scanned — so a scan that checked nothing never looks like a
+clean pass.
 
-Scans `.js .mjs .cjs .ts .tsx .py .sh`, skipping `node_modules`, `.git`,
-`data`, `dist`, `build`, `vendor`, virtualenvs, and similar. Zero
-dependencies; needs Node.js.
+Scans `.js .mjs .cjs .ts .tsx .py .sh` (plus `.json`/`.yaml`/`.yml` for
+`default-auto-on`), skipping `node_modules`, `.git`, `data`, `dist`,
+`build`, `vendor`, virtualenvs, test `fixtures`, and similar when walking
+a directory. An explicitly named path is never skipped:
+`code-check data/` scans it. Zero dependencies; needs Node.js.
 
 ## Rules
 
 | Rule | Item | Severity | Catches |
 |---|---|---|---|
 | `empty-catch` | A3 | warn/info | bare `catch {}` / `except: pass`; info when a reason comment documents the decision |
-| `log-only-catch` | A3 | warn | catch that only logs — no retry, no visible record |
-| `destructive-in-catch` | A1 | warn | delete/exit/logout inside catch: is the error proven permanent, not transient? |
-| `persist-empty-on-error` | A2 | error | catch assigns empty/default and persists it over real data |
+| `log-only-catch` | A3 | warn | catch that only logs — no retry, no visible record (words inside log strings do not count as recovery) |
+| `swallowed-error` | A3 | warn | `.catch(() => {})`, or catch/except that only returns null/None/false |
+| `destructive-in-catch` | A1 | warn/info | delete/exit/logout inside catch: is the error proven permanent, not transient? Info when the error is rethrown |
+| `persist-empty-on-error` | A2 | error/warn | catch assigns empty/default and persists it (in catch or saved after the catch) is error; merely returning `{}`/`[]` with no write in sight, or persisting then rethrowing, is warn. Error-recording saves (`saveErrorRecord`) do not count as persisting |
 | `retry-no-cap` | A4 | warn | unbounded retry loop or recursive retry with no attempt cap/backoff |
-| `network-no-timeout` | A5 | warn | `fetch`/`axios`/`http.request`/`requests.*`/`urlopen` with no timeout |
+| `network-no-timeout` | A5 | warn | global `fetch`/`axios`/`http.request`/`requests.*`/`urlopen` with no timeout/signal in the call arguments (`obj.fetch(...)` and `fetch(...) {}` method definitions are not the global) |
 | `write-no-atomic` | A2 | warn | state/config JSON written in place, no tmp+rename in file |
 | `daemon-no-heartbeat` | A6 | info | long-running process with no heartbeat/health/lock mention |
 | `no-dedup-hint` | B7 | info | inbound message handling with no dedup/idempotency key in sight |
 | `check-then-act` | B10 | warn | `existsSync` then `writeFileSync` on the same path (use flag `wx`) |
-| `boolean-suspicious` | C11 | error/warn | assignment in condition, `!x === y` precedence trap, loose `== true/false` |
-| `constant-multi-define` | C13 | warn/info | same `UPPER_SNAKE` constant defined more than once (warn if values differ) |
-| `default-auto-on` | C14 | error/warn | `autoReply: true` etc. in a config/defaults object (error) or other object literal (warn) |
+| `boolean-suspicious` | C11 | warn | assignment in condition, `!x === y` precedence trap, loose `== true/false` |
+| `constant-multi-define` | C13 | warn/info | same `UPPER_SNAKE` constant defined more than once (warn if values differ); `code-check-ignore constant-multi-define` on any definition suppresses it |
+| `default-auto-on` | C14 | error/warn | `autoReply: true` and camel/snake/kebab, `enable…`/`…Enabled`, quoted-key variants; error in a config/defaults container (`config`, `DEFAULT_CONFIG`, `defaultSettings`, …) or `.json`/`.yaml` config file, warn in other object literals |
 
 ## Manual checklist
 
@@ -84,6 +92,41 @@ answer them in the PR description:
 - **C12** Identifiers may have multiple forms; matching covers all.
 - **C13** Each path/constant has exactly one definition source.
 - **C14** Default config must not act outward on its own. Default off.
+
+## review-ledger: checklist reconciliation
+
+Lint cannot stop review items getting lost between "reviewer said it"
+and "fix task dispatched", or nobody reconciling item-by-item before
+the PR goes up. That is a process gap, so this repo also ships
+`review-ledger` (same tool, `code-check ledger …` subcommand):
+
+```sh
+code-check ledger import review.txt --source "PR #1 round 2"
+code-check ledger export            # pending checklist for the dispatch brief
+code-check ledger mark R7 done --evidence "commit abc123, self-test pass"
+code-check ledger mark R15 wontfix --note "accepted, documented in README"
+code-check ledger check --require-evidence   # exit 1 while anything pending
+```
+
+Import splits review text into numbered items (numbered / labelled
+`M1（高）` / bullet / sub-points) and imports **everything as
+pending** — a "confirmed fixed" heading is reviewer prose, not proof;
+pass `--confirmed-done` explicitly to import that section as done
+(only headings *starting* with `已确认修好` / `confirmed fixed` count,
+and each item settled that way is printed). Review labels in the
+`R<digits>` namespace are rejected at import: they would collide with
+the ledger's own R-ids and make `mark` ambiguous.
+Re-importing the same text is idempotent while items are pending, but
+a duplicate of a `done`/`wontfix` item **reopens it to pending** (and
+prints that it did): the same comment coming back means the earlier
+settlement did not hold. `done` requires `--evidence`, `wontfix`
+requires a `--note` reason, transitions clear stale evidence/notes,
+marking by a label that matches multiple items errors (use the R-id),
+and a ledger containing an illegal status exits 2. An empty or missing
+ledger also exits 2 — a check that reconciled nothing never looks like
+a clean pass. Ledger file: `--file`, else `$REVIEW_LEDGER`, else
+`./.review-ledger.json` (gitignored). Also installed standalone as
+`review-ledger` with the same commands.
 
 ## Install
 

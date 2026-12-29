@@ -38,3 +38,28 @@ function mentionOnly() {
 const config = { autoReply: false, autoReplyEnabled: false };
 
 module.exports = { Counter, fetchOk, cleanupAndRethrow, readOrRecord, mentionOnly, config };
+
+const IGNORED_LIMIT = 2;
+
+function timerCleanup() {
+  try {
+    doWork();
+  } catch (e) {
+    timer = null;
+    saveErrorRecord(e);
+  }
+}
+
+function useClient(client) {
+  client.fetch('/items');
+  return client.fetch('/more');
+}
+
+class Fetcher {
+  async fetch(url) { return url; }
+  fetch(url) { return url; }
+}
+
+const handler = {
+  async fetch(req) { return req; },
+};

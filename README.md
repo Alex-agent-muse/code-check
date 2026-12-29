@@ -34,10 +34,13 @@ code-check --no-manual       # skip the manual checklist reminder
 code-check --self-test       # run bundled fixture tests
 ```
 
+Treat it as a reminder, not a gate: it is a heuristic, so findings need
+a human look and a clean run does not prove the checklist items hold.
 Exit code is 1 when there is any error-level finding (or any warning
-with `--strict`), so it can gate a pre-commit hook or CI step. Exit code
-2 means a usage error — unknown flag, missing path, or zero files
-scanned — so a scan that checked nothing never looks like a clean pass.
+with `--strict`, if you deliberately want warnings to fail a step).
+Exit code 2 means a usage error — unknown flag, missing path, or zero
+files scanned — so a scan that checked nothing never looks like a
+clean pass.
 
 Scans `.js .mjs .cjs .ts .tsx .py .sh` (plus `.json`/`.yaml`/`.yml` for
 `default-auto-on`), skipping `node_modules`, `.git`, `data`, `dist`,
@@ -53,16 +56,16 @@ a directory. An explicitly named path is never skipped:
 | `log-only-catch` | A3 | warn | catch that only logs — no retry, no visible record (words inside log strings do not count as recovery) |
 | `swallowed-error` | A3 | warn | `.catch(() => {})`, or catch/except that only returns null/None/false |
 | `destructive-in-catch` | A1 | warn/info | delete/exit/logout inside catch: is the error proven permanent, not transient? Info when the error is rethrown |
-| `persist-empty-on-error` | A2 | error | catch assigns empty/default and persists it (in catch, returned as `{}`/`[]`, or saved after the catch) |
+| `persist-empty-on-error` | A2 | error/warn | catch assigns empty/default and persists it (in catch or saved after the catch) is error; merely returning `{}`/`[]` with no write in sight, or persisting then rethrowing, is warn. Error-recording saves (`saveErrorRecord`) do not count as persisting |
 | `retry-no-cap` | A4 | warn | unbounded retry loop or recursive retry with no attempt cap/backoff |
-| `network-no-timeout` | A5 | warn | `fetch`/`axios`/`http.request`/`requests.*`/`urlopen` with no timeout/signal in the call arguments |
+| `network-no-timeout` | A5 | warn | global `fetch`/`axios`/`http.request`/`requests.*`/`urlopen` with no timeout/signal in the call arguments (`obj.fetch(...)` and `fetch(...) {}` method definitions are not the global) |
 | `write-no-atomic` | A2 | warn | state/config JSON written in place, no tmp+rename in file |
 | `daemon-no-heartbeat` | A6 | info | long-running process with no heartbeat/health/lock mention |
 | `no-dedup-hint` | B7 | info | inbound message handling with no dedup/idempotency key in sight |
 | `check-then-act` | B10 | warn | `existsSync` then `writeFileSync` on the same path (use flag `wx`) |
 | `boolean-suspicious` | C11 | warn | assignment in condition, `!x === y` precedence trap, loose `== true/false` |
-| `constant-multi-define` | C13 | warn/info | same `UPPER_SNAKE` constant defined more than once (warn if values differ) |
-| `default-auto-on` | C14 | error/warn | `autoReply: true` and camel/snake/kebab, `enable…`/`…Enabled`, quoted-key variants, incl. `.json`/`.yaml` config files (error) or other object literal (warn) |
+| `constant-multi-define` | C13 | warn/info | same `UPPER_SNAKE` constant defined more than once (warn if values differ); `code-check-ignore constant-multi-define` on any definition suppresses it |
+| `default-auto-on` | C14 | error/warn | `autoReply: true` and camel/snake/kebab, `enable…`/`…Enabled`, quoted-key variants; error in a config/defaults container (`config`, `DEFAULT_CONFIG`, `defaultSettings`, …) or `.json`/`.yaml` config file, warn in other object literals |
 
 ## Manual checklist
 

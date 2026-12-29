@@ -56,3 +56,26 @@ async function fetchSignalOnlyAfter(url) {
 const settings = { "autoReplyEnabled": true, enableAutoSend: true, auto_send_messages: true };
 
 module.exports = { swallowPromise, readOrNull, readOrEmpty, loadAndSaveAfter, loadInitEmptySaveAfter, logMentionsRetry, fetchSignalOnlyAfter, settings };
+
+const DEFAULT_CONFIG = { autoReply: true };
+const defaultSettings = { autoSend: true };
+
+function readOrEmptyList() {
+  try {
+    return readThing();
+  } catch (e) {
+    return [];
+  }
+}
+
+function persistThenThrow() {
+  let state;
+  try {
+    state = readThing();
+  } catch (e) {
+    state = {};
+    saveState(state);
+    throw e;
+  }
+  return state;
+}

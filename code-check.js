@@ -39,11 +39,15 @@ const EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.py', '.sh',
 // ---------------------------------------------------------------- findings
 const findings = [];
 let currentLines = []; // lines of the file being scanned, for ignore comments
+const fileLines = new Map(); // file -> lines, kept for cross-file rules
 function report(sev, rule, item, file, line, msg, snippet) {
   // Suppression: `// code-check-ignore` (optionally + rule id) on the same
   // or preceding line. Use it with a reason; it is the documented-decision
-  // escape hatch, not a silencer for real findings.
-  for (const ln of [currentLines[line - 1], currentLines[line - 2]]) {
+  // escape hatch, not a silencer for real findings. Cross-file rules
+  // (constant-multi-define) report after scanning, when currentLines no
+  // longer holds the right file, so fall back to the per-file map.
+  const lines = currentLines.length ? currentLines : (fileLines.get(file) || []);
+  for (const ln of [lines[line - 1], lines[line - 2]]) {
     if (ln && ln.includes('code-check-ignore') &&
         (!ln.includes('code-check-ignore ') || ln.includes(rule))) return;
   }
@@ -128,6 +132,16 @@ function parenArgs(src, openIdx) {
   return null;
 }
 
+// Index of the ')' matching the '(' at openIdx, or -1.
+function parenEnd(src, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    if (src[i] === '(') depth++;
+    else if (src[i] === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
 // ------------------------------------------------------------------- rules
 // Each rule: id, checklist item, severity, check(file, src, ext)
 
@@ -197,12 +211,21 @@ function checkCatchBlocks(file, src, ext) {
     // Three shapes: persist inside the catch; return {} / [] as if the
     // read succeeded empty; assign empty in catch (or init empty before
     // try) and persist that variable after the catch block.
-    const PERSIST = /\b(writeFile\w*|persist\w*|save\w*|store\w*|flush\w*|setItem)\b/;
+    // Persist call names, minus error-recording saves: saveErrorRecord(e)
+    // records the failure (recovery), it does not persist the emptied
+    // variable — `timer = null; saveErrorRecord(e)` must not match.
+    const persistCallNames = [...bodyNoStr.matchAll(
+      /\b(writeFile\w*|persist\w*|save\w*|store\w*|flush\w*|setItem)\s*\(/g)]
+      .map(x => x[1]).filter(n => !/error/i.test(n));
     let persistEmpty = false;
-    if (/=\s*(null|\[\]|\{\}|''|"")\s*;/.test(bodyNoStr) && PERSIST.test(bodyNoStr)) {
+    let persistSev = 'error';
+    if (/=\s*(null|\[\]|\{\}|''|"")\s*;/.test(bodyNoStr) && persistCallNames.length) {
       persistEmpty = true;
     } else if (/^return\s+(\{\s*\}|\[\s*\])\s*;?$/.test(body)) {
+      // No persist in sight: the caller may or may not save the empty
+      // container. Warn, not error — error needs an actual write.
       persistEmpty = true;
+      persistSev = 'warn';
     } else {
       const emptyVars = new Set();
       for (const vm of bodyNoStr.matchAll(/([\w$]+)\s*=\s*(?:null|\[\s*\]|\{\s*\}|''|"")\s*;/g)) {
@@ -217,13 +240,19 @@ function checkCatchBlocks(file, src, ext) {
       const after = stripStrings(src.slice(blk.end + 1, blk.end + 1201));
       for (const v of emptyVars) {
         const persistCall = new RegExp(
-          `\\b(?:writeFile\\w*|persist\\w*|save\\w*|store\\w*|flush\\w*|setItem)\\s*\\([^)]*\\b${v}\\b`);
+          `\\b(?:writeFile\\w*|persist\\w*|save(?!\\w*[Ee]rror)\\w*|store\\w*|flush\\w*|setItem)\\s*\\([^)]*\\b${v}\\b`);
         if (persistCall.test(after)) { persistEmpty = true; break; }
       }
     }
     if (persistEmpty) {
-      report('error', 'persist-empty-on-error', 'A2', file, line,
-        'read failure becomes empty/default and is persisted (in catch, returned as {}, or saved after the catch): read failure is not empty data; this can wipe the original', snip);
+      // Rethrowing after the write still wrote, but the error propagates
+      // and (for the saved-after-catch shape) the save may never run:
+      // downgrade one level, like destructive-in-catch.
+      if (persistSev === 'error' && /\bthrow\b/.test(bodyNoStr)) persistSev = 'warn';
+      report(persistSev, 'persist-empty-on-error', 'A2', file, line,
+        persistSev === 'warn' && /^return\s/.test(body)
+          ? 'catch returns empty container as if the read succeeded empty: if the caller persists it, the original is wiped; read failure is not empty data'
+          : 'read failure becomes empty/default and is persisted (in catch or saved after the catch): read failure is not empty data; this can wipe the original', snip);
     }
     // A4: recursive retry from catch with no attempt counter in sight
     const before = src.slice(Math.max(0, m.index - 4000), m.index);
@@ -255,10 +284,11 @@ function checkPythonExcept(file, src) {
         'except: pass — failure silently swallowed; handle it or comment why ignoring is safe', lines[i]);
     } else if (body.length === 1 && /^return\s+(None|False|\{\s*\}|\[\s*\])$/.test(body[0])) {
       const empty = /\{\s*\}|\[\s*\]/.test(body[0]);
-      report(empty ? 'error' : 'warn', empty ? 'persist-empty-on-error' : 'swallowed-error',
+      // Empty container with no persist in sight: warn, like the JS rule.
+      report('warn', empty ? 'persist-empty-on-error' : 'swallowed-error',
         empty ? 'A2' : 'A3', file, i + 1,
         empty
-          ? 'except returns empty container as if the read succeeded empty: read failure is not empty data'
+          ? 'except returns empty container as if the read succeeded empty: if the caller persists it, the original is wiped; read failure is not empty data'
           : 'except only returns None/False: failure is indistinguishable from empty; record or re-raise', lines[i]);
     } else if (body.length > 0 && body.every(s => /^(print|logging\.\w+|logger\.\w+)\s*\(/.test(s))) {
       report('warn', 'log-only-catch', 'A3', file, i + 1,
@@ -294,7 +324,16 @@ function checkNetworkTimeout(file, src, ext) {
   const re = /\bfetch\s*\(/g;
   let m;
   while ((m = re.exec(clean)) !== null) {
-    const args = parenArgs(clean, clean.indexOf('(', m.index)) || '';
+    // Not the global fetch: obj.fetch(...) / this.fetch(...) is some
+    // client's own method, and fetch(...) { ... } is a method definition
+    // (class/object/Worker handler), not a call.
+    const before = clean.slice(0, m.index).replace(/\s+$/, '');
+    if (before.endsWith('.') || /\bfunction$/.test(before)) continue;
+    const openIdx = clean.indexOf('(', m.index);
+    const closeIdx = parenEnd(clean, openIdx);
+    if (closeIdx >= 0 && /^\s*\{/.test(clean.slice(closeIdx + 1, closeIdx + 40)) &&
+        /(^|[;{,}]|\b(async|static|get|set|export|default))\s*$/.test(before)) continue;
+    const args = parenArgs(clean, openIdx) || '';
     if (!/\bsignal\b|AbortSignal|timeout/i.test(args)) {
       report('warn', 'network-no-timeout', 'A5', file, lineOf(src, m.index),
         'fetch() with no signal/timeout in its arguments: one hung call blocks the whole batch', lineText(src, m.index));
@@ -385,7 +424,13 @@ function checkDefaultAutoOn(file, src, ext) {
   let m;
   while ((m = re.exec(clean)) !== null) {
     const before = clean.slice(Math.max(0, m.index - 200), m.index);
-    const inConfig = isConfigFile || /\b(config|defaults?|options|settings)\b[^}]*$/i.test(before);
+    // Container name containing config/default/options/settings anywhere,
+    // including camelCase and UPPER_SNAKE (defaultSettings, DEFAULT_CONFIG,
+    // appConfig) where \b around the keyword does not exist. The name must
+    // be assigned an object literal (or be a nested defaults:/config: key)
+    // with no closing brace between it and this key.
+    const inConfig = isConfigFile ||
+      /[\w$]*(?:config|defaults?|options|settings)[\w$]*\s*[:=]\s*\{[^}]*$/i.test(before);
     report(inConfig ? 'error' : 'warn', 'default-auto-on', 'C14', file, lineOf(clean, m.index),
       `${m[1]}: true in ${inConfig ? 'a config/defaults object or config file' : 'an object literal'}: outward-acting features must default off, opt-in explicitly`,
       lineText(src, m.index));
@@ -458,6 +503,15 @@ function reportConstDupes() {
     const files = new Set(defs.map(d => d.file));
     if (defs.length < 2) continue;
     const values = new Set(defs.map(d => d.value));
+    // Suppression on any one definition silences the cross-file finding;
+    // report() alone only sees the first definition's lines.
+    const suppressed = defs.some(d => {
+      const lines = fileLines.get(d.file) || [];
+      return [lines[d.line - 1], lines[d.line - 2]].some(ln => ln &&
+        ln.includes('code-check-ignore') &&
+        (!ln.includes('code-check-ignore ') || ln.includes('constant-multi-define')));
+    });
+    if (suppressed) continue;
     const sev = values.size > 1 ? 'warn' : 'info';
     const where = defs.map(d => `${d.file}:${d.line}`).join(', ');
     report(sev, 'constant-multi-define', 'C13', defs[0].file, defs[0].line,
@@ -491,6 +545,7 @@ function scanFile(file) {
   let src;
   try { src = fs.readFileSync(file, 'utf8'); } catch { return; }
   currentLines = src.split('\n');
+  fileLines.set(file, currentLines);
   const ext = path.extname(file);
   if (ext === '.json' || ext === '.yaml' || ext === '.yml') {
     checkDefaultAutoOn(file, src, ext);
@@ -610,25 +665,57 @@ function selfTest() {
   files.forEach(scanFile);
   currentLines = [];
   reportConstDupes();
-  const got = new Set(findings.map(f => `${path.basename(f.file)}:${f.rule}`));
-  const expect = [
-    ['bad.js', 'empty-catch'], ['bad.js', 'log-only-catch'],
-    ['bad.js', 'destructive-in-catch'], ['bad.js', 'persist-empty-on-error'],
-    ['bad.js', 'network-no-timeout'], ['bad.js', 'retry-no-cap'],
-    ['bad.js', 'write-no-atomic'], ['bad.js', 'check-then-act'],
-    ['bad.js', 'default-auto-on'], ['bad.js', 'boolean-suspicious'],
-    ['bad.py', 'empty-catch'], ['bad.py', 'network-no-timeout'],
-    ['bad.py', 'swallowed-error'],
-    ['bad.js', 'constant-multi-define'],
-    // round-1 counterexamples
-    ['bad3.js', 'swallowed-error'],        // .catch(() => {}) + return null
-    ['bad3.js', 'persist-empty-on-error'], // return {} + persist after catch
-    ['bad3.js', 'log-only-catch'],         // "will retry" only in log string
-    ['bad3.js', 'network-no-timeout'],     // signal only after the fetch call
-    ['bad3.js', 'default-auto-on'],        // quoted/camel/enable- variants
-    ['config.json', 'default-auto-on'],
-    ['config.yaml', 'default-auto-on'],
-  ];
+  // Exact findings as file:line:rule:severity (multiset: bad3.js:56 has
+  // three default-auto-on errors on one line). Any new, moved, re-severitied
+  // or vanished finding fails here, not just "rule mentioned somewhere".
+  const tally = list => {
+    const m = new Map();
+    for (const x of list) m.set(x, (m.get(x) || 0) + 1);
+    return m;
+  };
+  const got = tally(findings.map(f =>
+    `${path.basename(f.file)}:${f.line}:${f.rule}:${f.sev}`));
+  const expect = tally([
+    'bad.js:3:constant-multi-define:warn',
+    'bad.js:4:default-auto-on:error',
+    'bad.js:9:empty-catch:warn',
+    'bad.js:14:network-no-timeout:warn',
+    'bad.js:15:log-only-catch:warn',
+    'bad.js:23:destructive-in-catch:warn',
+    'bad.js:33:persist-empty-on-error:error',
+    'bad.js:35:write-no-atomic:warn',
+    'bad.js:40:retry-no-cap:warn',
+    'bad.js:41:network-no-timeout:warn',
+    'bad.js:46:check-then-act:warn',
+    'bad.js:52:boolean-suspicious:warn',
+    'bad.js:53:boolean-suspicious:warn',
+    'bad.py:7:network-no-timeout:warn',
+    'bad.py:8:empty-catch:warn',
+    'bad.py:15:swallowed-error:warn',
+    'bad3.js:5:swallowed-error:warn',
+    'bad3.js:11:swallowed-error:warn',
+    // return {} / [] with no persist in sight: warn, not error
+    'bad3.js:19:persist-empty-on-error:warn',
+    'bad3.js:28:persist-empty-on-error:error',
+    'bad3.js:31:write-no-atomic:warn',
+    'bad3.js:38:empty-catch:warn',
+    'bad3.js:38:persist-empty-on-error:error',
+    'bad3.js:45:log-only-catch:warn',
+    'bad3.js:51:network-no-timeout:warn',
+    'bad3.js:56:default-auto-on:error',
+    'bad3.js:56:default-auto-on:error',
+    'bad3.js:56:default-auto-on:error',
+    // container names: DEFAULT_CONFIG and defaultSettings are config too
+    'bad3.js:60:default-auto-on:error',
+    'bad3.js:61:default-auto-on:error',
+    'bad3.js:66:persist-empty-on-error:warn',
+    // persist then rethrow: downgraded error -> warn
+    'bad3.js:75:persist-empty-on-error:warn',
+    'config.json:1:default-auto-on:error',
+    'config.yaml:1:default-auto-on:error',
+    'config.yaml:2:default-auto-on:error',
+    'good2.js:17:destructive-in-catch:info',
+  ]);
   let fail = 0;
   const check = (ok, label) => {
     console.log(`${ok ? 'PASS' : 'FAIL'} ${label}`);
@@ -636,7 +723,20 @@ function selfTest() {
   };
   check(missing.length === 0 && files.length >= 7,
     `explicit fixtures path scanned (${files.length} files, not skipped)`);
-  for (const [f, r] of expect) check(got.has(`${f}:${r}`), `detects ${r} in ${f}`);
+  const exactDiffs = [];
+  for (const k of new Set([...expect.keys(), ...got.keys()])) {
+    if (expect.get(k) !== got.get(k)) {
+      exactDiffs.push(`${k} expected x${expect.get(k) || 0} got x${got.get(k) || 0}`);
+    }
+  }
+  check(exactDiffs.length === 0,
+    `exact file:line:rule:severity findings (${findings.length})`);
+  exactDiffs.forEach(d => console.log(`      ${d}`));
+  // Suppression: IGNORED_LIMIT is defined in bad2.js (with
+  // code-check-ignore constant-multi-define) and good2.js with different
+  // values; the cross-file rule must honour the ignore comment.
+  check(!findings.some(f => /IGNORED_LIMIT/.test(f.msg)),
+    'code-check-ignore suppresses constant-multi-define');
   // severity counterexamples
   const boolAssign = findings.find(f => f.rule === 'boolean-suspicious' &&
     /assignment inside/.test(f.msg));
@@ -671,8 +771,30 @@ function selfTest() {
     // explicit fixtures path above scanned them
     check(runCli([path.join(__dirname, 'tests')]).code === 2,
       'fixtures skipped when walking a parent dir');
+    // --strict: warn-only file passes normally, fails under --strict;
+    // an error file fails either way.
+    const warnFile = path.join(emptyDir, 'warn-only.js');
+    fs.writeFileSync(warnFile, 'try { x(); } ' + 'catch' + ' (e) {}\n');
+    check(runCli(['--no-manual', warnFile]).code === 0,
+      'warn-only file exits 0 without --strict');
+    check(runCli(['--strict', '--no-manual', warnFile]).code === 1,
+      'warn-only file exits 1 with --strict');
+    const errFile = path.join(emptyDir, 'error.js');
+    fs.writeFileSync(errFile, 'const config = { autoReply: true };\n');
+    check(runCli(['--no-manual', errFile]).code === 1,
+      'error file exits 1 without --strict');
+    // Suppression via CLI: ignore comment on the line silences the rule,
+    // and only that rule.
+    const suppFile = path.join(emptyDir, 'suppressed.js');
+    fs.writeFileSync(suppFile,
+      'const config = { autoReply: true }; // code-check-ignore default-auto-on fixture\n' +
+      'try { x(); } ' + 'catch' + ' (e) {}\n');
+    const supp = runCli(['--json', suppFile]);
+    check(supp.code === 0 && !/default-auto-on/.test(supp.out) &&
+      /empty-catch/.test(supp.out),
+      'code-check-ignore silences only the named rule');
   } finally {
-    fs.rmdirSync(emptyDir);
+    fs.rmSync(emptyDir, { recursive: true, force: true });
   }
   console.log(fail ? `\nself-test: ${fail} failures` : '\nself-test: all pass');
   process.exit(fail ? 1 : 0);

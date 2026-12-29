@@ -11,6 +11,7 @@
 //
 // Usage:
 //   code-check ledger import <file|-> [--file <ledger>] [--source <label>]
+//                                      [--confirmed-done]
 //   code-check ledger add "<text>" [--file <ledger>]
 //   code-check ledger list [--status pending|done|wontfix] [--json]
 //   code-check ledger export [--format md|text|json]   # dispatch checklist
@@ -54,13 +55,19 @@ function loadLedger(file, { create = false } = {}) {
   }
   let data;
   try {
-    data = JSON.parse(raw.replace(/^﻿/, ''));
+    data = JSON.parse(raw.replace(/^\uFEFF/, ''));
   } catch (e) {
     // A corrupt ledger is not an empty ledger: refuse, never overwrite.
     fail(`ledger ${file} is not valid JSON (${e.message}); fix or move it aside, not overwriting`);
   }
   if (!data || !Array.isArray(data.items) || typeof data.nextId !== 'number') {
     fail(`ledger ${file} has unexpected shape; not overwriting`);
+  }
+  for (const it of data.items) {
+    if (!it || !STATUSES.includes(it.status)) {
+      fail(`ledger ${file} item ${it && it.id ? it.id : '(no id)'} has invalid status ` +
+        `${JSON.stringify(it && it.status)} (expected ${STATUSES.join('|')}); not overwriting`);
+    }
   }
   return data;
 }
@@ -103,7 +110,7 @@ function severityOf(text) {
   return null;
 }
 
-function splitReview(text) {
+function splitReview(text, { confirmedDone = false } = {}) {
   const items = [];
   let section = null;
   let current = null;
@@ -144,44 +151,75 @@ function splitReview(text) {
         : /中|medium/i.test(it.sevHint || '') ? 'medium'
         : /低|low/i.test(it.sevHint || '') ? 'low' : null) ||
         severityOf(it.text) || severityOf(it.section || ''),
-      status: DONE_SECTION_RE.test(it.section || '') ? 'done' : 'pending',
+      // L1: a "confirmed fixed" heading is reviewer prose, not proof.
+      // Import everything pending unless the caller explicitly opts in
+      // with --confirmed-done.
+      status: confirmedDone && DONE_SECTION_RE.test(it.section || '') ? 'done' : 'pending',
     }))
     .filter(it => it.text.length >= 4);
 }
 
 // ------------------------------------------------------------- commands
-function importText(file, text, source) {
-  const parsed = splitReview(text);
+function importText(file, text, source, opts = {}) {
+  const parsed = splitReview(text, { confirmedDone: !!opts.confirmedDone });
   if (parsed.length === 0) {
     fail('no review items found in input (expected numbered / labelled / bullet lines); nothing imported');
   }
   const data = loadLedger(file, { create: true });
-  const seen = new Set(data.items.map(it => it.hash));
-  let added = 0, skipped = 0;
+  const byHash = new Map(data.items.map(it => [it.hash, it]));
+  const batchSeen = new Set();
+  let added = 0, skipped = 0, reopened = 0;
   for (const p of parsed) {
     const hash = hashText(p.text);
-    if (seen.has(hash)) { skipped++; continue; } // re-import is idempotent
-    seen.add(hash);
-    data.items.push({
+    if (batchSeen.has(hash)) { skipped++; continue; }
+    batchSeen.add(hash);
+    const existing = byHash.get(hash);
+    if (existing) {
+      if (p.status === 'done') {
+        // Explicit --confirmed-done is the only import path that settles.
+        if (existing.status !== 'done') {
+          existing.status = 'done';
+          existing.evidence = 'review text: confirmed fixed (--confirmed-done)';
+          existing.note = null;
+          existing.updatedAt = new Date().toISOString();
+          console.log(`confirmed done ${existing.id}: ${existing.text}`);
+        } else skipped++;
+      } else if (existing.status === 'done' || existing.status === 'wontfix') {
+        // L3: the same comment coming back means the earlier settlement
+        // did not hold. Reopen loudly instead of deduping it away.
+        const was = existing.status;
+        existing.status = 'pending';
+        existing.evidence = null;
+        existing.note = null;
+        existing.source = source || existing.source;
+        existing.updatedAt = new Date().toISOString();
+        reopened++;
+        console.log(`reopened ${existing.id} (was ${was}): ${existing.text}`);
+      } else skipped++; // already pending: re-import stays idempotent
+      continue;
+    }
+    const item = {
       id: `R${data.nextId++}`,
       label: p.label, section: p.section, severity: p.severity,
       text: p.text, status: p.status,
-      evidence: p.status === 'done' ? 'review text: confirmed fixed' : null,
+      evidence: p.status === 'done' ? 'review text: confirmed fixed (--confirmed-done)' : null,
       note: null,
       source: source || null, hash,
       createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-    });
+    };
+    data.items.push(item);
+    byHash.set(hash, item);
     added++;
   }
   saveLedger(file, data);
   const pending = data.items.filter(it => it.status === 'pending').length;
-  console.log(`imported ${added} item(s), skipped ${skipped} duplicate(s); ` +
-    `ledger ${file}: ${data.items.length} total, ${pending} pending`);
+  console.log(`imported ${added} item(s), skipped ${skipped} duplicate(s), ` +
+    `reopened ${reopened}; ledger ${file}: ${data.items.length} total, ${pending} pending`);
 }
 
 function counts(data) {
   const c = { pending: 0, done: 0, wontfix: 0 };
-  data.items.forEach(it => c[it.status]++);
+  data.items.forEach(it => { if (c[it.status] !== undefined) c[it.status]++; });
   return c;
 }
 
@@ -221,8 +259,8 @@ function cmdExport(file, opts) {
   const format = opts.format || 'md';
   if (format === 'json') { console.log(JSON.stringify(data.items, null, 2)); return; }
   if (!['md', 'text'].includes(format)) fail('--format must be md|text|json');
-  const pending = data.items.filter(it => it.status === 'pending');
-  const settled = data.items.filter(it => it.status !== 'pending');
+  const pending = data.items.filter(it => it.status !== 'done' && it.status !== 'wontfix');
+  const settled = data.items.filter(it => it.status === 'done' || it.status === 'wontfix');
   const lines = [];
   lines.push(format === 'md' ? '## Review ledger — pending items (fix every one, or mark wontfix with a reason)'
     : 'Review ledger — pending items:');
@@ -253,18 +291,27 @@ function cmdMark(file, id, status, opts) {
   if (status === 'wontfix' && !opts.note) {
     fail('wontfix requires --note "<reason>" — an unexplained skip is how items get lost');
   }
+  if (status === 'done' && !(opts.evidence && opts.evidence.trim())) {
+    fail('done requires --evidence <commit/PR/test> — an unverifiable done is how items get lost');
+  }
   const data = loadLedger(file);
-  const it = data.items.find(x => x.id === id || x.label === id);
+  // L4: an exact R-id always wins; a label must match exactly one item.
+  let it = data.items.find(x => x.id === id);
+  if (!it) {
+    const byLabel = data.items.filter(x => x.label === id);
+    if (byLabel.length > 1) {
+      fail(`label ${id} is ambiguous (${byLabel.map(x => x.id).join(', ')}); mark by R-id`);
+    }
+    it = byLabel[0];
+  }
   if (!it) fail(`no item ${id} in ledger (ids look like R1, R2, ...)`);
   it.status = status;
-  if (opts.evidence) it.evidence = opts.evidence;
-  if (opts.note) it.note = opts.note;
+  // Clear stale settlement fields on every transition: evidence from a
+  // previous done must not survive a reopen/wontfix, and vice versa.
+  it.evidence = status === 'done' ? opts.evidence : null;
+  it.note = opts.note || null;
   it.updatedAt = new Date().toISOString();
   saveLedger(file, data);
-  if (status === 'done' && !it.evidence) {
-    console.error(`warning: ${it.id} marked done without evidence; ` +
-      'add --evidence <commit/PR/test> so re-review can verify it');
-  }
   console.log(`${fmtItem(it)} -> ${status}`);
 }
 
@@ -273,12 +320,14 @@ function cmdCheck(file, opts) {
   if (!data.items.length) {
     fail('ledger is empty — nothing was reconciled; import the review text first');
   }
-  const pending = data.items.filter(it => it.status === 'pending');
+  // Anything not explicitly settled counts as uncleared (loadLedger
+  // already rejects unknown statuses with exit 2; this is belt-and-braces).
+  const pending = data.items.filter(it => it.status !== 'done' && it.status !== 'wontfix');
   const noEvidence = opts.requireEvidence
     ? data.items.filter(it => it.status === 'done' && !it.evidence) : [];
   if (pending.length || noEvidence.length) {
     if (pending.length) {
-      console.error(`review-ledger check: ${pending.length} pending item(s) not reconciled:`);
+      console.error(`review-ledger check: ${pending.length} uncleared item(s) not reconciled:`);
       pending.forEach(it => console.error(`  [ ] ${fmtItem(it)}`));
     }
     if (noEvidence.length) {
@@ -292,7 +341,7 @@ function cmdCheck(file, opts) {
 }
 
 const LEDGER_USAGE = `Usage:
-  review-ledger import <file|-> [--source <label>] [--file <ledger>]
+  review-ledger import <file|-> [--source <label>] [--confirmed-done] [--file <ledger>]
   review-ledger add "<text>" [--file <ledger>]
   review-ledger list [--status pending|done|wontfix] [--json] [--file <ledger>]
   review-ledger export [--format md|text|json] [--file <ledger>]
@@ -314,6 +363,7 @@ function parseOpts(args) {
       opts[VALUE_FLAGS[a]] = args[++i];
     } else if (a === '--json') opts.json = true;
     else if (a === '--require-evidence') opts.requireEvidence = true;
+    else if (a === '--confirmed-done') opts.confirmedDone = true;
     else if (a.startsWith('-') && a !== '-') fail(`unknown argument: ${a}\n${LEDGER_USAGE}`);
     else pos.push(a);
   }
@@ -340,7 +390,7 @@ function main(argv) {
         if (!fs.existsSync(pos[0])) fail(`input not found: ${pos[0]}`);
         text = fs.readFileSync(pos[0], 'utf8');
       }
-      importText(file, text, opts.source);
+      importText(file, text, opts.source, opts);
       break;
     }
     case 'add': {
@@ -401,28 +451,37 @@ function selfTest() {
       're-import is idempotent (dedup by hash)');
     r = run(['list', '--file', ledger, '--json']);
     const items = JSON.parse(r.out);
-    check(items.length === 5 && items[0].status === 'done' &&
-      items.filter(i => i.status === 'pending').length === 4,
-      'confirmed-fixed section imports as done, rest pending');
+    check(items.length === 5 &&
+      items.filter(i => i.status === 'pending').length === 5,
+      'L1: import is all pending, confirmed-fixed heading does not auto-done');
+    const ledgerDone = path.join(dir, 'ledger-confirmed.json');
+    r = run(['import', input, '--confirmed-done', '--file', ledgerDone]);
+    const doneItems = JSON.parse(run(['list', '--file', ledgerDone, '--json']).out);
+    check(r.code === 0 && doneItems[0].status === 'done' &&
+      doneItems.filter(i => i.status === 'pending').length === 4,
+      'L1: --confirmed-done explicitly imports confirmed-fixed section as done');
     check(items.some(i => i.label === 'M1' && i.severity === 'high'),
       'label and severity parsed');
     r = run(['check', '--file', ledger]);
-    check(r.code === 1 && /4 pending/.test(r.out), 'check fails while pending remain');
+    check(r.code === 1 && /5 uncleared/.test(r.out), 'check fails while pending remain');
     r = run(['export', '--file', ledger]);
-    check(r.code === 0 && /- \[ \] R2/.test(r.out) && /Already settled/.test(r.out),
-      'export is a dispatch checklist with pending first');
+    check(r.code === 0 && /- \[ \] R1/.test(r.out) && /- \[ \] R2/.test(r.out),
+      'export is a dispatch checklist with every pending item');
     r = run(['mark', 'R2', 'wontfix', '--file', ledger]);
     check(r.code === 2, 'wontfix without reason is a usage error');
     r = run(['mark', 'R2', 'done', '--evidence', 'commit abc123', '--file', ledger]);
     check(r.code === 0, 'mark done with evidence');
     r = run(['mark', 'R3', 'done', '--file', ledger]);
-    check(r.code === 0 && /without evidence/.test(r.out), 'done without evidence warns');
-    r = run(['check', '--require-evidence', '--file', ledger]);
-    check(r.code === 1 && /without evidence/.test(r.out),
-      'check --require-evidence catches unverifiable done');
+    check(r.code === 2 && /done requires --evidence/.test(r.out),
+      'mark done without evidence is refused');
+    const r3 = JSON.parse(run(['list', '--file', ledger, '--json']).out)
+      .find(i => i.id === 'R3');
+    check(r3.status === 'pending' && !r3.evidence,
+      'refused done leaves item pending with no evidence');
     for (const id of ['R4', 'R5']) {
       run(['mark', id, 'wontfix', '--note', 'accepted risk, documented', '--file', ledger]);
     }
+    run(['mark', 'R1', 'done', '--evidence', 'PR #1 test', '--file', ledger]);
     run(['mark', 'R3', 'done', '--evidence', 'PR #1 test', '--file', ledger]);
     r = run(['check', '--require-evidence', '--file', ledger]);
     check(r.code === 0 && /clean/.test(r.out), 'check passes when all reconciled');
@@ -447,6 +506,72 @@ function selfTest() {
     check(r.code === 0 && /imported 1/.test(r.out), 'add single item');
     r = run(['import', '-', '--file', ledger], '- stdin 导入一条\n');
     check(r.code === 0 && /imported 1/.test(r.out), 'import from stdin');
+    // L2: illegal status in the ledger file is a usage error, never clean.
+    const badStatus = path.join(dir, 'bad-status.json');
+    fs.writeFileSync(badStatus, JSON.stringify({ version: 1, nextId: 2, items: [
+      { id: 'R1', label: null, section: null, severity: null, text: 'x item',
+        status: 'open', evidence: null, note: null, source: null, hash: 'h' }] }));
+    r = run(['check', '--file', badStatus]);
+    check(r.code === 2 && /invalid status/.test(r.out),
+      'L2: check rejects illegal status with exit 2 (not settled, not clean)');
+    r = run(['list', '--file', badStatus]);
+    check(r.code === 2 && /invalid status/.test(r.out),
+      'L2: list rejects illegal status with exit 2');
+    // L3 + evidence clearing, isolated ledger.
+    const ledger3 = path.join(dir, 'ledger-reopen.json');
+    const one = path.join(dir, 'one.txt');
+    fs.writeFileSync(one, '- 同一条意见又回来了\n');
+    run(['import', one, '--file', ledger3]);
+    run(['mark', 'R1', 'done', '--evidence', 'commit abc', '--file', ledger3]);
+    r = run(['import', one, '--file', ledger3]);
+    let item3 = JSON.parse(run(['list', '--file', ledger3, '--json']).out)[0];
+    check(r.code === 0 && /reopened R1 \(was done\)/.test(r.out) &&
+      item3.status === 'pending' && !item3.evidence && !item3.note,
+      'L3: duplicate of a done item reopens pending, printed, evidence cleared');
+    run(['mark', 'R1', 'wontfix', '--note', 'accepted', '--file', ledger3]);
+    r = run(['import', one, '--file', ledger3]);
+    item3 = JSON.parse(run(['list', '--file', ledger3, '--json']).out)[0];
+    check(/reopened R1 \(was wontfix\)/.test(r.out) &&
+      item3.status === 'pending' && !item3.note,
+      'L3: duplicate of a wontfix item reopens pending, note cleared');
+    r = run(['import', one, '--file', ledger3]);
+    check(/skipped 1/.test(r.out) && /reopened 0/.test(r.out),
+      'L3: duplicate of a pending item stays idempotent');
+    run(['mark', 'R1', 'done', '--evidence', 'commit def', '--note', 'old note',
+      '--file', ledger3]);
+    run(['mark', 'R1', 'pending', '--file', ledger3]);
+    item3 = JSON.parse(run(['list', '--file', ledger3, '--json']).out)[0];
+    check(item3.status === 'pending' && !item3.evidence && !item3.note,
+      'mark pending clears stale evidence and note');
+    run(['mark', 'R1', 'wontfix', '--note', 'reason', '--file', ledger3]);
+    item3 = JSON.parse(run(['list', '--file', ledger3, '--json']).out)[0];
+    check(!item3.evidence && item3.note === 'reason',
+      'mark wontfix clears stale evidence');
+    run(['mark', 'R1', 'done', '--evidence', 'commit ghi', '--file', ledger3]);
+    item3 = JSON.parse(run(['list', '--file', ledger3, '--json']).out)[0];
+    check(item3.evidence === 'commit ghi' && !item3.note,
+      'mark done clears stale wontfix note');
+    // L4: duplicate labels are ambiguous; R-id still works.
+    const ledger4 = path.join(dir, 'ledger-labels.json');
+    const dupLabels = path.join(dir, 'dup-labels.txt');
+    fs.writeFileSync(dupLabels, 'M1 第一条同名意见\nM1 第二条同名意见\n');
+    run(['import', dupLabels, '--file', ledger4]);
+    r = run(['mark', 'M1', 'done', '--evidence', 'x', '--file', ledger4]);
+    check(r.code === 2 && /ambiguous/.test(r.out) && /R1, R2/.test(r.out),
+      'L4: marking an ambiguous label errors and lists R-ids');
+    r = run(['mark', 'R2', 'done', '--evidence', 'x', '--file', ledger4]);
+    check(r.code === 0, 'L4: marking by exact R-id still works');
+    // BOM: ledger files with a BOM load; source uses the escape, not a
+    // literal invisible BOM character.
+    const bomLedger = path.join(dir, 'bom.json');
+    fs.writeFileSync(bomLedger, '\uFEFF' + JSON.stringify({ version: 1, nextId: 2, items: [
+      { id: 'R1', label: null, section: null, severity: null, text: 'bom item',
+        status: 'done', evidence: 'x', note: null, source: null, hash: 'h' }] }));
+    r = run(['check', '--file', bomLedger]);
+    check(r.code === 0, 'BOM-prefixed ledger loads');
+    const src = fs.readFileSync(__filename, 'utf8');
+    check(src.includes('\\uFEFF') && !src.includes('\uFEFF'),
+      'source uses \\uFEFF escape, no literal BOM');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

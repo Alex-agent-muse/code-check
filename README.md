@@ -109,12 +109,18 @@ code-check ledger check --require-evidence   # exit 1 while anything pending
 ```
 
 Import splits review text into numbered items (numbered / labelled
-`M1（高）` / bullet / sub-points; a "confirmed fixed" section imports
-as done). Re-importing the same text is idempotent (dedup by content
-hash). `wontfix` requires a reason; `done` without evidence warns, and
-`check --require-evidence` fails on it. An empty or missing ledger
-exits 2 — a check that reconciled nothing never looks like a clean
-pass. Ledger file: `--file`, else `$REVIEW_LEDGER`, else
+`M1（高）` / bullet / sub-points) and imports **everything as
+pending** — a "confirmed fixed" heading is reviewer prose, not proof;
+pass `--confirmed-done` explicitly to import that section as done.
+Re-importing the same text is idempotent while items are pending, but
+a duplicate of a `done`/`wontfix` item **reopens it to pending** (and
+prints that it did): the same comment coming back means the earlier
+settlement did not hold. `done` requires `--evidence`, `wontfix`
+requires a `--note` reason, transitions clear stale evidence/notes,
+marking by a label that matches multiple items errors (use the R-id),
+and a ledger containing an illegal status exits 2. An empty or missing
+ledger also exits 2 — a check that reconciled nothing never looks like
+a clean pass. Ledger file: `--file`, else `$REVIEW_LEDGER`, else
 `./.review-ledger.json` (gitignored). Also installed standalone as
 `review-ledger` with the same commands.
 
